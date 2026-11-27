@@ -1,0 +1,1077 @@
+---
+title: "Mini-Project #03: Where My People At?"
+subtitle: "Dominican-Americans in New York City and across the United States"
+author: "Leonard Kiplagat"
+format:
+  html:
+    toc: true
+    code-fold: true
+    code-summary: "Show code"
+    fig-align: left
+    include-in-header:
+      - text: |
+          <style>
+          /* No faint rules under headings or between sections */
+          h1, h2, h3, .h1, .h2, .h3 { border-bottom: none !important; padding-bottom: 0 !important; }
+          hr { display: none; }
+          /* Left-align figures and interactive (girafe) widgets */
+          .quarto-figure, .cell-output-display, figure { text-align: left !important; }
+          .quarto-figure img, .cell-output-display img { margin-left: 0 !important; margin-right: auto !important; }
+          .html-widget, .girafe_container_std { margin-left: 0 !important; margin-right: auto !important; text-align: left !important; }
+          .girafe_container_std svg { margin-left: 0 !important; }
+          </style>
+execute:
+  warning: false
+  message: false
+---
+
+### Introduction
+
+The Welcomed by the New Colossus initiative seeks to explore the geographic distribution and demographic characteristics of immigrant-origin communities across the United States. This report focuses on **Dominican-Americans**, given their cultural significance and demographic presence within New York City and the broader United States.
+
+Through the systematic integration of the **American Community Survey (ACS), NYC Neighborhood Tabulation Areas (NTAs)**, and **Primary Land Use Tax Lot Output (PLUTO)** datasets, this study examines population concentration, residential density, and geographic settlement patterns at both national and neighborhood levels. The objective is to establish an empirical understanding of Dominican-American communities and their relationship with the urban environment.
+
+
+### Setup
+
+This section establishes the analytical environment by loading the requisite R libraries, defining geographic parameters, and configuring the data acquisition framework. These foundational components ensure methodological consistency, spatial accuracy, and reproducibility throughout the analysis.
+
+```{r}
+#| label: setup
+#| code-summary: "Setting up: packages and global parameters"
+
+library(tidyverse)
+library(tidycensus)
+library(sf)
+library(httr2)
+library(gt)
+library(scales)
+library(ggiraph)
+library(patchwork)
+
+# The Census API key is stored once via
+# tidycensus::census_api_key("...", install = TRUE).
+options(tigris_use_cache = TRUE)
+sf_use_s2(FALSE)
+
+DATA_DIR <- file.path("data", "mp03")
+dir.create(DATA_DIR, showWarnings = FALSE, recursive = TRUE)
+
+# Analysis vintage: latest 5-year ACS (2020-2024) at time of writing.
+ACS_YEAR <- 2024
+ACS_SURVEY <- "acs5"
+
+# Population of interest: Hispanic or Latino, Dominican (Dominican Republic)
+ACS_VARS <- c(total_pop = "B01003_001", dominican = "B03001_007")
+
+NYC_CBSA <- "35620" # New York-Newark-Jersey City, NY-NJ metro area
+NYC_COUNTIES <- c("005", "047", "061", "081", "085")
+NY_CRS <- 2263 # NY State Plane (Long Island), US feet
+SQFT_PER_SQMI <- 5280^2
+
+# Shared table style: left-aligned, compact font, one line per cell,
+# no faint grey borders; only a single dark rule under the column labels.
+style_gt <- function(tbl) {
+  tbl |>
+    tab_options(
+      quarto.disable_processing = TRUE,
+      table.align = "left",
+      table.font.size = px(12),
+      heading.align = "left",
+      heading.title.font.size = px(15),
+      heading.subtitle.font.size = px(12),
+      column_labels.font.size = px(12),
+      column_labels.font.weight = "bold",
+      data_row.padding = px(3),
+      table.border.top.style = "hidden",
+      table.border.bottom.style = "hidden",
+      heading.border.bottom.style = "hidden",
+      column_labels.border.top.style = "hidden",
+      column_labels.border.bottom.style = "solid",
+      column_labels.border.bottom.width = px(1),
+      column_labels.border.bottom.color = "#333333",
+      column_labels.vlines.style = "hidden",
+      table_body.hlines.style = "hidden",
+      table_body.vlines.style = "hidden",
+      table_body.border.top.style = "hidden",
+      table_body.border.bottom.style = "hidden",
+      stub.border.style = "hidden",
+      footnotes.border.bottom.style = "hidden",
+      source_notes.border.bottom.style = "hidden"
+    ) |>
+    tab_style(
+      style = cell_text(whitespace = "nowrap"),
+      locations = list(cells_body(), cells_column_labels(),
+                       cells_column_spanners(), cells_title())
+    )
+}
+
+# Shared ggplot touch: no grid lines, left-aligned titles
+theme_clean <- function(base_size = 12) {
+  theme_minimal(base_size = base_size) +
+    theme(panel.grid = element_blank(),
+          plot.title.position = "plot",
+          plot.caption.position = "plot",
+          plot.caption = element_text(hjust = 0))
+}
+```
+
+### Data Acquisition
+
+Reliable demographic and spatial comparisons require consistent and geographically aligned source data. The report retrieves population estimates from the U.S. Census Bureau, neighborhood boundaries from the NYC Department of City Planning, and property-level characteristics from the PLUTO dataset. Each dataset is cached locally to facilitate reproducibility and minimize redundant API requests.
+
+
+```{r}
+#| label: standardized-caching-mechanism
+#| code-summary: "standardized caching mechanism"
+
+# This report establish a standardized caching mechanism to retrieve and store Census data in CSV or GeoPackage format.
+# This approach improves computational efficiency while maintaining consistency across subsequent analytical operations.
+```
+
+
+```{r}
+#| label: cache-helper
+#| code-summary: "Caching wrapper around get_acs()"
+
+#' Fetch ACS data once, cache to disk, and always read from the cache.
+#' Tabular results go to CSV; results with geometry go to GeoPackage.
+#' Caching Function
+
+cached_acs <- function(file_name, ..., geometry = FALSE) {
+  path <- file.path(DATA_DIR, file_name)
+
+  if (!file.exists(path)) {
+    result <- get_acs(..., geometry = geometry)
+    if (geometry) {
+      write_sf(result, path, delete_dsn = TRUE)
+    } else {
+      write_csv(result, path)
+    }
+  }
+
+  if (geometry) {
+    read_sf(path)
+  } else {
+    read_csv(path, col_types = cols(GEOID = col_character()))
+  }
+}
+```
+
+### CBSA Population Breakdown
+
+To establish a national perspective, the report retrieves total and Dominican-origin population estimates for every Core-Based Statistical Area (CBSA) in the United States, along with national and state totals and a broader Hispanic-origin breakdown for each CBSA.
+
+```{r}
+#| label: task1-cbsa
+
+cbsa <- cached_acs(
+  "cbsa_dominican.gpkg",
+  geography = "cbsa",
+  variables = ACS_VARS,
+  year = ACS_YEAR,
+  survey = ACS_SURVEY,
+  output = "wide",
+  geometry = TRUE
+) |>
+  transmute(
+    GEOID,
+    NAME,
+    metro = str_detect(NAME, "Metro Area"),
+    total_pop = total_popE,
+    dominican = dominicanE,
+    dominican_moe = dominicanM,
+    dom_share = dominican / total_pop
+  )
+
+# Broader Hispanic-origin breakdown for every CBSA (used in EDA Q5)
+HISPANIC_GROUPS <- c(
+  "Not Hispanic or Latino" = "B03001_002",
+  "Mexican" = "B03001_004",
+  "Puerto Rican" = "B03001_005",
+  "Cuban" = "B03001_006",
+  "Dominican" = "B03001_007",
+  "Central American" = "B03001_008",
+  "South American" = "B03001_016",
+  "Other Hispanic or Latino" = "B03001_027"
+)
+
+cbsa_hispanic <- cached_acs(
+  "cbsa_hispanic_origin.csv",
+  geography = "cbsa",
+  variables = HISPANIC_GROUPS,
+  year = ACS_YEAR,
+  survey = ACS_SURVEY
+)
+
+# National and state totals (denominators for EDA Q6; states for mapping)
+us_total <- cached_acs(
+  "us_dominican.csv",
+  geography = "us",
+  variables = ACS_VARS,
+  year = ACS_YEAR,
+  survey = ACS_SURVEY,
+  output = "wide"
+)
+
+states <- cached_acs(
+  "state_dominican.gpkg",
+  geography = "state",
+  variables = ACS_VARS,
+  year = ACS_YEAR,
+  survey = ACS_SURVEY,
+  output = "wide",
+  geometry = TRUE
+)
+```
+
+### NYC Tract Population Breakdown
+
+To facilitate a more granular demographic assessment, the report retrieves census tract-level population estimates across the five boroughs of New York City. These geographic units provide the foundation for evaluating population distribution, residential density, and neighborhood-level demographic characteristics.
+
+```{r}
+#| label: task2-tracts
+
+nyc_tracts <- cached_acs(
+  "nyc_tracts_dominican.gpkg",
+  geography = "tract",
+  state = "NY",
+  county = NYC_COUNTIES,
+  variables = ACS_VARS,
+  year = ACS_YEAR,
+  survey = "acs5", # tract estimates exist only in ACS-5
+  output = "wide",
+  geometry = TRUE
+) |>
+  transmute(
+    GEOID,
+    tract_name = NAME,
+    total_pop = total_popE,
+    dominican = dominicanE
+  ) |>
+  st_transform(NY_CRS)
+
+nyc_tracts$land_sqmi <- as.numeric(st_area(nyc_tracts)) / SQFT_PER_SQMI
+```
+
+### NYC Neighborhood Tabulation Areas
+
+Neighborhood Tabulation Areas provide a standardized geographic framework for examining demographic patterns within New York City. The report retrieves the corresponding spatial boundaries and transform them into a consistent coordinate reference system to facilitate subsequent spatial integration.
+
+```{r}
+#| label: task3-nta
+
+NTA_BASE_URL <- paste0(
+  "https://s-media.nyc.gov/agencies/dcp/assets/files/zip/",
+  "data-tools/bytes/nynta2020_"
+)
+NTA_RELEASES <- c("26d", "26c", "26b", "26a", "25d", "25c", "25b", "25a")
+
+# Candidate sources, newest DCP release first; the NYC Open Data
+# shapefile export of the same layer (9nt8-h7nd) is the last resort.
+NTA_URLS <- c(
+  paste0(NTA_BASE_URL, NTA_RELEASES, ".zip"),
+  paste0("https://data.cityofnewyork.us/api/geospatial/9nt8-h7nd",
+         "?method=export&format=Shapefile")
+)
+
+# Some servers reject R's default user agent, so send a browser-like one
+BROWSER_UA <- paste(
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+  "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+)
+
+#' TRUE if the file at `path` is a readable zip that contains a .shp
+is_valid_shp_zip <- function(path) {
+  contents <- tryCatch(unzip(path, list = TRUE), error = function(e) NULL)
+  !is.null(contents) && any(str_detect(contents$Name, "\\.shp$"))
+}
+
+load_nyc_nta <- function() {
+  # 1. Make sure the data directory exists
+  dir.create(DATA_DIR, showWarnings = FALSE, recursive = TRUE)
+
+  zip_path <- file.path(DATA_DIR, "nynta2020.zip")
+  unzip_dir <- file.path(DATA_DIR, "nynta2020")
+
+  # Discard a partial or corrupt download left by an earlier failed run
+  if (file.exists(zip_path) && !is_valid_shp_zip(zip_path)) {
+    file.remove(zip_path)
+    unlink(unzip_dir, recursive = TRUE)
+  }
+
+  # 2. Download only if we do not already have a valid zip file
+  if (!file.exists(zip_path)) {
+    for (url in NTA_URLS) {
+      result <- tryCatch(
+        {
+          request(url) |>
+            req_user_agent(BROWSER_UA) |>
+            req_retry(max_tries = 3) |>
+            req_timeout(120) |>
+            req_perform(path = zip_path)
+          "ok"
+        },
+        error = function(e) conditionMessage(e)
+      )
+
+      if (result == "ok" && is_valid_shp_zip(zip_path)) {
+        message("Downloaded NTA shapefile from ", url)
+        break
+      }
+
+      message("Failed: ", url, "\n  ", result)
+      if (file.exists(zip_path)) file.remove(zip_path)
+    }
+
+    if (!file.exists(zip_path)) {
+      stop(
+        "Could not download the NTA shapefile. Download it manually from ",
+        "the NYC Planning NTA page and save it as ", zip_path
+      )
+    }
+  }
+
+  # 3. Unzip once
+  if (!dir.exists(unzip_dir)) {
+    unzip(zip_path, exdir = unzip_dir)
+  }
+
+  # 4. Read the shapefile
+  shp_path <- list.files(
+    unzip_dir,
+    pattern = "\\.shp$", recursive = TRUE, full.names = TRUE
+  )[1]
+
+  # 5. Keep only the columns we use; 6. return the sf object.
+  # Lower-case names first: DCP and Open Data spell them differently
+  # (e.g. NTAName vs. ntaname).
+  read_sf(shp_path) |>
+    rename_with(str_to_lower) |>
+    select(
+      nta_code = nta2020,
+      nta_name = ntaname,
+      boro_name = boroname,
+      nta_type = ntatype
+    ) |>
+    mutate(nta_type = as.character(nta_type)) |>
+    st_transform(NY_CRS)
+}
+
+nta <- load_nyc_nta()
+```
+
+### Aggregate Tracts to NTAs
+
+Census tracts and Neighborhood Tabulation Areas represent different levels of geographic aggregation. This report assign each census tract to the NTA with which it shares the largest spatial overlap, thereby minimizing duplication and establishing consistent neighborhood-level population estimates.
+
+```{r}
+#| label: task4-aggregate
+
+tract_to_nta <- nyc_tracts |>
+  st_join(
+    nta |> select(nta_code),
+    join = st_intersects,
+    largest = TRUE
+  ) |>
+  st_drop_geometry() |>
+  select(GEOID, nta_code)
+
+nta_pop <- nyc_tracts |>
+  st_drop_geometry() |>
+  inner_join(tract_to_nta, by = "GEOID") |>
+  group_by(nta_code) |>
+  summarize(
+    total_pop = sum(total_pop, na.rm = TRUE),
+    dominican = sum(dominican, na.rm = TRUE),
+    n_tracts = n(),
+    .groups = "drop"
+  )
+
+nta_dom <- nta |>
+  left_join(nta_pop, by = "nta_code") |>
+  mutate(
+    dom_share = if_else(total_pop > 0, dominican / total_pop, NA_real_)
+  )
+
+nta_dom$land_sqmi <- as.numeric(st_area(nta_dom)) / SQFT_PER_SQMI
+
+# Sanity check: how much of the city's population was assigned to an NTA
+pop_assigned <- sum(nta_dom$total_pop, na.rm = TRUE) /
+  sum(nyc_tracts$total_pop)
+```
+
+Aggregation check: `r percent(pop_assigned, 0.01)` of NYC's tract-level
+population was assigned to an NTA.
+
+### NYC PLUTO
+
+The PLUTO dataset provides property-level information on land use, residential units, building characteristics, and commercial floor area. I integrate these records with census tract and neighborhood boundaries to examine the relationship between demographic distribution and New York City's built environment.
+
+```{r}
+#| label: task5-pluto
+
+PLUTO_URL <- "https://data.cityofnewyork.us/resource/64uk-42ks.csv"
+PLUTO_COLS <- c(
+  "bbl", "borough", "bct2020", "landuse", "bldgclass",
+  "unitsres", "unitstotal", "lotarea", "bldgarea", "resarea",
+  "comarea", "officearea", "retailarea", "numfloors", "numbldgs",
+  "latitude", "longitude"
+)
+
+load_pluto <- function(page_size = 50000) {
+  path <- file.path(DATA_DIR, "pluto.csv")
+
+  if (!file.exists(path)) {
+    pages <- list()
+    offset <- 0
+
+    repeat {
+      page <- request(PLUTO_URL) |>
+        req_url_query(
+          `$select` = paste(PLUTO_COLS, collapse = ","),
+          `$order` = ":id", # stable ordering so pages never overlap
+          `$limit` = page_size,
+          `$offset` = offset
+        ) |>
+        req_retry(max_tries = 5) |>
+        req_timeout(300) |>
+        req_perform() |>
+        resp_body_string() |>
+        I() |>
+        read_csv(col_types = cols(.default = col_character()))
+
+      pages[[length(pages) + 1]] <- page
+      message("PLUTO rows ", offset + 1, " to ", offset + nrow(page))
+
+      # A short page means we have reached the end of the data set
+      if (nrow(page) < page_size) break
+      offset <- offset + page_size
+    }
+
+    bind_rows(pages) |> write_csv(path)
+  }
+
+  read_csv(
+    path,
+    col_types = cols(
+      bbl = col_character(),
+      borough = col_character(),
+      bct2020 = col_character(),
+      landuse = col_character(),
+      bldgclass = col_character(),
+      .default = col_double()
+    )
+  )
+}
+
+# PLUTO's bct2020 = borough code (1 digit) + 2020 tract (6 digits).
+# Convert to the 11-digit Census GEOID: "36" + county FIPS + tract.
+BORO_TO_FIPS <- c(
+  "1" = "061", "2" = "005", "3" = "047", "4" = "081", "5" = "085"
+)
+
+pluto <- load_pluto() |>
+  mutate(
+    bct2020 = str_remove(bct2020, "\\.0+$"),
+    GEOID = if_else(
+      str_length(bct2020) == 7,
+      paste0("36", BORO_TO_FIPS[str_sub(bct2020, 1, 1)],
+             str_sub(bct2020, 2, 7)),
+      NA_character_
+    ),
+    across(c(officearea, comarea, resarea, unitsres, bldgarea),
+           \(x) replace_na(x, 0))
+  )
+
+# Tract-level building summaries
+pluto_tract <- pluto |>
+  filter(!is.na(GEOID)) |>
+  group_by(GEOID) |>
+  summarize(
+    office_sqft = sum(officearea),
+    res_sqft = sum(resarea),
+    com_sqft = sum(comarea),
+    bldg_sqft = sum(bldgarea),
+    res_units = sum(unitsres),
+    .groups = "drop"
+  )
+
+# Lot-level PLUTO mapped to NTAs with a point-in-polygon join
+pluto_nta <- pluto |>
+  filter(!is.na(latitude), !is.na(longitude)) |>
+  st_as_sf(coords = c("longitude", "latitude"), crs = 4326) |>
+  st_transform(NY_CRS) |>
+  st_join(nta |> select(nta_code, nta_name), join = st_intersects) |>
+  st_drop_geometry()
+
+tracts_full <- nyc_tracts |>
+  left_join(pluto_tract, by = "GEOID") |>
+  left_join(tract_to_nta, by = "GEOID") |>
+  left_join(st_drop_geometry(nta) |> select(nta_code, nta_name),
+            by = "nta_code")
+```
+
+`pluto` holds `r comma(nrow(pluto))` tax lots;
+`r percent(mean(!is.na(pluto$GEOID)), 0.1)` of them have a valid 2020
+census tract.
+
+## Exploratory Data Analysis
+
+The exploratory analysis establishes the demographic, geographic, and infrastructural context of Dominican-American communities. Through comparative analysis and spatial visualization, This report examines population concentration, housing availability, residential density, and land-use characteristics to identify disparities across geographic units.
+
+## 1. Most office floor area
+
+Understanding the spatial distribution of office infrastructure provides insight into the economic and commercial composition of New York City. The report aggregates office floor area at the census tract level to identify the city's most prominent concentration of office space.
+
+```{r}
+#| label: eda-q1
+
+top_office <- tracts_full |>
+  st_drop_geometry() |>
+  slice_max(office_sqft, n = 1)
+```
+
+The tract with the most office space is **`r top_office$tract_name`**
+(`r top_office$nta_name`), with
+**`r comma(top_office$office_sqft / 1e6, 0.1)` million sq ft** of office
+floor area.
+
+## 2. Most residential units
+
+Residential infrastructure plays a fundamental role in shaping demographic settlement patterns. The report aggregates residential units across Neighborhood Tabulation Areas to identify neighborhoods with the largest housing inventories.
+
+```{r}
+#| label: eda-q2
+
+nta_units <- pluto_nta |>
+  filter(!is.na(nta_code)) |>
+  group_by(nta_code, nta_name) |>
+  summarize(res_units = sum(unitsres), .groups = "drop") |>
+  arrange(desc(res_units))
+
+top_units <- slice_head(nta_units, n = 1)
+```
+
+The NTA with the most residential units is
+**`r top_units$nta_name`**, with
+**`r comma(top_units$res_units)`** units.
+
+## 3. Highest population density
+
+To establish a comprehensive understanding of residential density, this report evaluates population relative to both residential floor area and available housing units. These complementary measures distinguish between the intensity of residential space utilization and average residential occupancy.
+
+It exclude census tracts with fewer than 500 residents or less than 10,000 square feet of residential space, as insufficient residential infrastructure may produce disproportionately inflated density estimates.
+
+```{r}
+#| label: eda-q3
+
+density_tracts <- tracts_full |>
+  st_drop_geometry() |>
+  filter(total_pop >= 500, res_sqft >= 10000, res_units > 0) |>
+  mutate(
+    pop_per_1k_sqft = total_pop / res_sqft * 1000,
+    pop_per_unit = total_pop / res_units,
+    rank_sqft = min_rank(desc(pop_per_1k_sqft)),
+    rank_unit = min_rank(desc(pop_per_unit))
+  )
+
+density_tracts |>
+  filter(rank_sqft <= 10 | rank_unit <= 10) |>
+  arrange(rank_sqft) |>
+  mutate(tract_name = tract_name |>
+           str_remove(";?\\s*New York$") |>
+           str_replace("Census Tract", "Tract")) |>
+  select(tract_name, nta_name, total_pop, pop_per_1k_sqft, rank_sqft,
+         pop_per_unit, rank_unit) |>
+  gt() |>
+  tab_header(
+    title = "Densest NYC census tracts by residential space",
+    subtitle = "Top 10 by either measure; ACS 2020-2024 and PLUTO"
+  ) |>
+  cols_label(
+    tract_name = "Tract",
+    nta_name = "Neighborhood",
+    total_pop = "Population",
+    pop_per_1k_sqft = "Res. / 1k sq ft",
+    rank_sqft = "Rank",
+    pop_per_unit = "Res. / unit",
+    rank_unit = "Rank"
+  ) |>
+  fmt_number(total_pop, decimals = 0) |>
+  fmt_number(c(pop_per_1k_sqft, pop_per_unit), decimals = 2) |>
+  tab_spanner("Per sq ft", c(pop_per_1k_sqft, rank_sqft)) |>
+  tab_spanner("Per unit", c(pop_per_unit, rank_unit)) |>
+  data_color(rank_sqft, palette = "Blues", reverse = TRUE) |>
+  data_color(rank_unit, palette = "Blues", reverse = TRUE) |>
+  style_gt()
+
+rank_overlap <- density_tracts |>
+  filter(rank_sqft <= 10, rank_unit <= 10) |>
+  nrow()
+```
+
+`r rank_overlap` of the top 10 tracts are in the top 10 on both measures.The comparison illustrates how alternative density measures can produce different neighborhood rankings. Residential floor area captures the intensity of physical space utilization, whereas residents per housing unit provide insight into average occupancy.
+
+## 4. Metros with the largest Dominican share
+
+To examine Dominican-American settlement patterns beyond New York City, they  report identifies the five metropolitan areas with the highest proportion of residents identifying as Dominican. Using relative population shares rather than absolute counts facilitates meaningful comparisons across metropolitan areas of different population sizes.
+
+```{r}
+#| label: eda-q4
+
+top5_share <- cbsa |>
+  st_drop_geometry() |>
+  filter(metro, GEOID != NYC_CBSA) |>
+  slice_max(dom_share, n = 5)
+
+top5_share |>
+  select(NAME, total_pop, dominican, dominican_moe, dom_share) |>
+  mutate(NAME = str_remove(NAME, " Metro Area")) |>
+  gt() |>
+  tab_header(
+    title = "Metro areas (excluding NYC) with the highest Dominican share",
+    subtitle = "ACS 2020-2024 5-year estimates"
+  ) |>
+  cols_label(
+    NAME = "Metro area",
+    total_pop = "Total population",
+    dominican = "Dominican-Americans",
+    dominican_moe = "MOE (±)",
+    dom_share = "Share"
+  ) |>
+  fmt_number(c(total_pop, dominican, dominican_moe), decimals = 0) |>
+  fmt_percent(dom_share, decimals = 1) |>
+  data_color(dom_share, palette = "Oranges") |>
+  style_gt()
+```
+
+The table identifies metropolitan areas where Dominican-Americans constitute a relatively significant proportion of the local population. These concentrations provide a demographic foundation for identifying prominent Dominican-American communities beyond New York.
+
+## 5. Ancestry mix in a large non-NYC metro
+
+To contextualize Dominican-American representation within the broader demographic composition, The report examine Hispanic-origin population estimates in the most populous metropolitan area identified in the preceding analysis. This comparison establishes the relative prominence of Dominican-Americans alongside other demographic groups.
+
+```{r}
+#| label: eda-q5
+#| fig-width: 8
+#| fig-height: 4.5
+
+# The most populous metro among the five from Q4
+focus_metro <- slice_max(top5_share, total_pop, n = 1)
+focus_label <- str_remove(focus_metro$NAME, " Metro Area")
+
+focus_mix <- cbsa_hispanic |>
+  filter(GEOID == focus_metro$GEOID) |>
+  mutate(
+    group = names(HISPANIC_GROUPS)[match(variable, HISPANIC_GROUPS)],
+    share = estimate / focus_metro$total_pop,
+    is_dominican = group == "Dominican"
+  )
+
+ggplot(focus_mix,
+       aes(x = share, y = fct_reorder(group, share), fill = is_dominican)) +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = percent(share, 0.1)), hjust = -0.15, size = 3.5) +
+  scale_x_continuous(labels = percent, expand = expansion(c(0, 0.12))) +
+  scale_fill_manual(values = c(`TRUE` = "#d95f02", `FALSE` = "grey65"),
+                    guide = "none") +
+  labs(
+    title = paste("Hispanic origin in the", focus_label, "metro area"),
+    subtitle = "Share of total metro population, ACS 2020-2024",
+    x = NULL, y = NULL,
+    caption = "Source: U.S. Census Bureau, ACS table B03001"
+  ) +
+  theme_clean(base_size = 12) +
+  theme(axis.text.x = element_blank())
+```
+
+The visualization illustrates the demographic composition of the selected metropolitan area, highlighting Dominican-American representation relative to other Hispanic-origin populations and non-Hispanic residents.
+
+## 6. Where Dominican-Americans live, as a share of all
+
+To assess the geographic concentration of Dominican-Americans at the national level,  the report calculates the proportion of the total U.S. Dominican-origin population residing within individual metropolitan and micropolitan areas. The cumulative distribution provides insight into the extent of geographic concentration across the country.
+
+```{r}
+#| label: eda-q6
+
+us_dominican <- us_total$dominicanE
+
+ny_state_share <- states |>
+  st_drop_geometry() |>
+  filter(NAME == "New York") |>
+  pull(dominicanE) / us_dominican
+
+metro_dist <- cbsa |>
+  st_drop_geometry() |>
+  arrange(desc(dominican)) |>
+  mutate(rank = row_number())
+
+nyc_metro_share <- metro_dist |>
+  filter(GEOID == NYC_CBSA) |>
+  pull(dominican) / us_dominican
+
+metro_dist |>
+  filter(rank <= 10) |>
+  select(NAME, dominican) |>
+  bind_rows(tibble(
+    NAME = "All other areas",
+    dominican = us_dominican - sum(metro_dist$dominican[1:10])
+  )) |>
+  mutate(
+    NAME = str_remove(NAME, " Metro Area"),
+    share = dominican / us_dominican,
+    cumulative = cumsum(share)
+  ) |>
+  gt() |>
+  tab_header(
+    title = "Where Dominican-Americans live",
+    subtitle = paste0("Share of all ", comma(us_dominican),
+                      " Dominican-Americans, ACS 2020-2024")
+  ) |>
+  cols_label(NAME = "Metro area", dominican = "Dominican-Americans",
+             share = "Share of U.S. total", cumulative = "Cumulative") |>
+  fmt_number(dominican, decimals = 0) |>
+  fmt_percent(c(share, cumulative), decimals = 1) |>
+  tab_style(cell_text(weight = "bold"),
+            cells_body(rows = str_detect(NAME, "^New York"))) |>
+  style_gt()
+```
+
+Of the `r comma(us_dominican)` Dominican-Americans in the U.S.,
+**`r percent(ny_state_share, 0.1)`** live in New York State and
+**`r percent(nyc_metro_share, 0.1)`** live in the New York metro area.
+
+The distinction between metropolitan population share and national population share is particularly important. While the former measures local demographic representation, the latter establishes the relative contribution of each geographic area to the broader Dominican-American population.
+
+## 7. Population vs. housing across tracts
+
+To examine the relationship between residential infrastructure and population distribution, this report evaluates the association between residential housing units and census tract population. Linear and log-log regression models provide complementary frameworks for assessing the magnitude and proportionality of this relationship.
+
+```{r}
+#| label: eda-q7
+#| fig-width: 8
+#| fig-height: 5.5
+
+pop_housing <- tracts_full |>
+  st_drop_geometry() |>
+  filter(total_pop > 0, res_units > 0)
+
+fit_linear <- lm(total_pop ~ res_units, data = pop_housing)
+fit_loglog <- lm(log(total_pop) ~ log(res_units), data = pop_housing)
+
+p_scatter <- ggplot(pop_housing, aes(res_units, total_pop)) +
+  geom_point_interactive(
+    aes(tooltip = paste0(htmltools::htmlEscape(tract_name), "<br>",
+                         htmltools::htmlEscape(nta_name), "<br>",
+                         comma(res_units), " units, ",
+                         comma(total_pop), " residents"),
+        data_id = GEOID),
+    alpha = 0.35, size = 1.2, colour = "#1b6ca8"
+  ) +
+  geom_smooth(method = "lm", formula = y ~ x, colour = "black",
+              linewidth = 0.7, se = FALSE, linetype = "dashed") +
+  geom_smooth(method = "loess", formula = y ~ x, colour = "#d95f02",
+              linewidth = 1, se = FALSE) +
+  scale_x_log10(labels = comma) +
+  scale_y_log10(labels = comma) +
+  labs(
+    title = "Residents vs. residential units, NYC census tracts",
+    subtitle = "Log scales; dashed = linear fit, orange = LOESS",
+    x = "Residential units (PLUTO)", y = "Population (ACS 2020-2024)",
+    caption = "Hover over a point to see the tract"
+  ) +
+  theme_clean(base_size = 12) +
+  theme(axis.line = element_line(colour = "grey30", linewidth = 0.4),
+        axis.ticks = element_line(colour = "grey30", linewidth = 0.4))
+
+girafe(ggobj = p_scatter, width_svg = 8, height_svg = 5.5,
+       options = list(opts_hover(css = "fill:#d95f02;stroke:black;")))
+```
+
+The linear model's R² is
+`r round(summary(fit_linear)$r.squared, 2)`; on the log-log scale it is
+`r round(summary(fit_loglog)$r.squared, 2)` with an elasticity of
+`r round(coef(fit_loglog)[2], 2)` (a value below 1 means population grows
+more slowly than unit counts).
+
+The regression models provide an empirical assessment of the relationship between housing availability and population size. However, variations in household composition, housing occupancy, and residential development may account for disparities that are not captured by housing inventory alone. Consequently, the observed relationship should be interpreted as an association rather than causation.
+
+## 8. NTAs with the tallest buildings
+
+Building height represents an important dimension of urban development and vertical land utilization. This report compares average building heights, floor-area-weighted averages, and maximum building heights across Neighborhood Tabulation Areas to identify concentrations of vertical development.
+
+```{r}
+#| label: eda-q8
+
+nta_height <- pluto_nta |>
+  filter(!is.na(nta_code), numfloors > 0) |>
+  group_by(nta_name) |>
+  summarize(
+    mean_floors = mean(numfloors),
+    # Weight by floor area: the height of building a typical sq ft is in
+    wtd_floors = weighted.mean(numfloors, pmax(bldgarea, 1)),
+    max_floors = max(numfloors),
+    n_30plus = sum(numfloors >= 30),
+    .groups = "drop"
+  ) |>
+  slice_max(mean_floors, n = 10)
+
+nta_height |>
+  gt() |>
+  tab_header(title = "NYC neighborhoods with the tallest buildings",
+             subtitle = "Average number of floors per tax lot (PLUTO)") |>
+  cols_label(nta_name = "Neighborhood", mean_floors = "Avg. floors",
+             wtd_floors = "Weighted floors",
+             max_floors = "Tallest", n_30plus = "Lots 30+ floors") |>
+  fmt_number(c(mean_floors, wtd_floors), decimals = 1) |>
+  fmt_number(c(max_floors, n_30plus), decimals = 0) |>
+  data_color(mean_floors, palette = "Purples") |>
+  style_gt()
+```
+
+The distinction between conventional and floor-area-weighted averages provides a more comprehensive understanding of neighborhood building characteristics by accounting for disparities in the physical scale of development.
+
+## 9. Population density across NYC
+
+Spatial visualization facilitates the identification of demographic patterns that may not be readily apparent through tabular analysis. The report calculates population density per square mile across New York City's census tracts and employ a logarithmic color scale to accommodate substantial variations in population concentration.
+
+```{r}
+#| label: eda-q9
+#| fig-width: 8
+#| fig-height: 8
+
+tracts_full |>
+  mutate(density = if_else(total_pop > 0, total_pop / land_sqmi,
+                           NA_real_)) |>
+  ggplot() +
+  geom_sf(aes(fill = density), colour = NA) +
+  scale_fill_viridis_c(
+    option = "magma", trans = "log10", labels = comma,
+    na.value = "grey90", name = "Residents\nper sq mi"
+  ) +
+  labs(
+    title = "Population density by census tract",
+    subtitle = "New York City, ACS 2020-2024 (log color scale)",
+    caption = "Grey: tracts with no residents (parks, airports, etc.)"
+  ) +
+  theme_void(base_size = 12) +
+  theme(plot.title.position = "plot",
+        plot.caption = element_text(hjust = 0),
+        legend.position = "inside",
+        legend.position.inside = c(0.15, 0.78))
+```
+
+## 10. New Yorkers in primarily commercial areas
+
+The coexistence of residential and commercial infrastructure is a defining characteristic of New York City's urban environment. The report examines the proportion of residents living in census tracts where commercial space constitutes a substantial share of total building floor area.
+
+To account for the methodological limitations associated with an arbitrary classification threshold, I evaluate commercial floor area thresholds of 50%, 60%, and 75%.
+
+```{r}
+#| label: eda-q10
+
+commercial <- tracts_full |>
+  st_drop_geometry() |>
+  filter(bldg_sqft > 0) |>
+  mutate(com_frac = com_sqft / bldg_sqft)
+
+commercial_summary <- tibble(threshold = c(0.5, 0.6, 0.75)) |>
+  mutate(
+    tracts = map_int(threshold, \(t) sum(commercial$com_frac > t)),
+    residents = map_dbl(
+      threshold, \(t) sum(commercial$total_pop[commercial$com_frac > t])
+    ),
+    share_nyc = residents / sum(nyc_tracts$total_pop)
+  )
+
+commercial_summary |>
+  gt() |>
+  tab_header(title = "Residents of primarily commercial tracts") |>
+  cols_label(threshold = "Commercial share >",
+             tracts = "Tracts", residents = "Residents",
+             share_nyc = "Share of NYC") |>
+  fmt_percent(threshold, decimals = 0) |>
+  fmt_number(c(tracts, residents), decimals = 0) |>
+  fmt_percent(share_nyc, decimals = 1) |>
+  style_gt()
+
+com_50 <- filter(commercial_summary, threshold == 0.5)
+```
+
+At the 50% threshold, about **`r comma(com_50$residents)`** New Yorkers
+(`r percent(com_50$share_nyc, 0.1)` of the city) live in primarily
+commercial tracts.
+
+The comparative thresholds demonstrate how the definition of a predominantly commercial area influences population estimates. This sensitivity analysis provides a more transparent assessment of the relationship between commercial development and residential settlement.
+
+# Atlas of American Communities: Dominican-Americans
+
+```{r}
+#| label: atlas-facts
+
+nyc_dominican <- sum(nyc_tracts$dominican)
+
+top_nta_count <- nta_dom |>
+  st_drop_geometry() |>
+  slice_max(dominican, n = 1)
+
+top_nta_share <- nta_dom |>
+  st_drop_geometry() |>
+  filter(total_pop >= 1000) |>
+  slice_max(dom_share, n = 1)
+
+nyc_boro <- nta_dom |>
+  st_drop_geometry() |>
+  group_by(boro_name) |>
+  summarize(dominican = sum(dominican, na.rm = TRUE)) |>
+  slice_max(dominican, n = 1)
+```
+
+Geographic Distribution and Cultural Identity
+
+The Dominican-American community represents a significant component of the demographic and cultural landscape of the United States. Dominican migration expanded considerably following the Immigration and Nationality Act of 1965, alongside political and economic developments in the Dominican Republic. Over subsequent decades, Dominican immigrants established communities characterized by cultural continuity, entrepreneurship, family networks, and economic participation.
+
+According to the 2020–2024 American Community Survey, approximately `r comma(us_dominican)` individuals in the United States identify as Dominican. Of this population, `r percent(nyc_metro_share, 0.1)` reside within the New York metropolitan area, while `r percent(ny_state_share, 0.1)` reside within New York State. These demographic estimates provide an empirical foundation for understanding the geographic significance of New York within the broader Dominican-American community.
+
+However, Dominican-American settlement extends beyond New York. Communities in Massachusetts, Rhode Island, and other parts of the northeastern United States have also contributed to the geographic expansion of the Dominican diaspora. Outside the New York metropolitan area, `r str_remove(top5_share$NAME[1], " Metro Area")` records the highest relative Dominican population concentration among metropolitan areas, with Dominican-Americans constituting approximately `r percent(top5_share$dom_share[1], 0.1)` of its population.
+
+At the municipal level, New York City accommodates approximately `r comma(nyc_dominican)` Dominican-Americans, representing `r percent(nyc_dominican / sum(nyc_tracts$total_pop), 0.1)` of the city's total population. Among the five boroughs, `r nyc_boro$boro_name` accommodates the largest Dominican-American population, with approximately `r comma(nyc_boro$dominican)` residents identifying as Dominican.
+
+A more granular neighborhood-level assessment identifies `r top_nta_count$nta_name` as the neighborhood with the largest Dominican-American population, accommodating approximately `r comma(top_nta_count$dominican)` residents. Meanwhile, `r top_nta_share$nta_name` exhibits the highest relative concentration among neighborhoods with at least 1,000 residents, with Dominican-Americans constituting `r percent(top_nta_share$dom_share, 0.1)` of its population.
+
+Beyond demographic representation, neighborhoods such as Washington Heights offer visitors an opportunity to experience Dominican cultural identity through local cuisine, music, businesses, and community institutions. These establishments illustrate how immigrant-origin communities contribute to the socioeconomic and cultural fabric of American cities.
+
+Collectively, the national and neighborhood-level analyses demonstrate that Dominican-American settlement is geographically heterogeneous. While New York remains a prominent demographic and cultural center, the broader distribution of Dominican-American communities reflects the evolving nature of migration, economic participation, and cultural preservation across the United States.
+
+## Dominican-Americans across U.S. metro areas
+
+To establish a national geographic perspective, the report construct an interactive choropleth map illustrating the proportion of Dominican-Americans across U.S. metropolitan areas. The visualization facilitates the identification of regional demographic concentrations while accounting for disparities in metropolitan population sizes.
+
+Interactive functionality enables readers to examine both absolute population estimates and relative demographic representation across individual metropolitan areas.
+
+```{r}
+#| label: atlas-map-us
+#| fig-width: 10
+#| fig-height: 6.5
+
+us_states <- states |>
+  filter(!NAME %in% c("Puerto Rico")) |>
+  tigris::shift_geometry()
+
+us_metros <- cbsa |>
+  filter(metro) |>
+  st_transform(st_crs(us_states)) |>
+  st_filter(us_states)
+
+p_us <- ggplot() +
+  geom_sf(data = us_states, fill = "grey97", colour = "grey70",
+          linewidth = 0.2) +
+  geom_sf_interactive(
+    data = us_metros,
+    aes(fill = dom_share,
+        tooltip = paste0(htmltools::htmlEscape(NAME), "<br>",
+                         comma(dominican), " Dominican-Americans (",
+                         percent(dom_share, 0.1), ")"),
+        data_id = GEOID),
+    colour = "white", linewidth = 0.1
+  ) +
+  scale_fill_distiller(
+    palette = "Oranges", direction = 1, trans = "sqrt",
+    labels = percent, name = "Dominican share\nof population"
+  ) +
+  labs(
+    title = "Dominican-Americans are concentrated in the Northeast",
+    subtitle = "Share of metro population identifying as Dominican, ACS 2020-2024",
+    caption = "Source: U.S. Census Bureau, ACS table B03001"
+  ) +
+  theme_void(base_size = 12) +
+  theme(plot.title.position = "plot",
+        plot.caption = element_text(hjust = 0),
+        legend.position = "bottom", legend.key.width = unit(1.5, "cm"))
+
+girafe(ggobj = p_us, width_svg = 10, height_svg = 6.5,
+       options = list(opts_hover(css = "stroke:black;stroke-width:1;")))
+```
+
+## Dominican neighborhoods of New York City
+
+To complement the national assessment, the report examine Dominican-American population concentration at the neighborhood level within New York City. The interactive spatial visualization is integrated with a comparative bar chart highlighting the fifteen neighborhoods with the highest relative Dominican population concentration.
+
+This approach facilitates a simultaneous assessment of geographic location and demographic representation, providing a more granular understanding of Dominican-American settlement patterns.
+
+```{r}
+#| label: atlas-map-nyc
+#| fig-width: 11
+#| fig-height: 7
+
+nta_plot <- nta_dom |>
+  mutate(
+    dom_share_plot = if_else(total_pop >= 500, dom_share, NA_real_),
+    tip = paste0(htmltools::htmlEscape(nta_name), " (", boro_name, ")<br>",
+                 comma(dominican), " Dominican-Americans<br>",
+                 percent(dom_share, 0.1), " of residents")
+  )
+
+top_ntas <- nta_plot |>
+  st_drop_geometry() |>
+  filter(total_pop >= 500) |>
+  slice_max(dom_share, n = 15)
+
+p_nyc_map <- ggplot(nta_plot) +
+  geom_sf_interactive(
+    aes(fill = dom_share_plot, tooltip = tip, data_id = nta_code),
+    colour = "white", linewidth = 0.1
+  ) +
+  scale_fill_distiller(
+    palette = "Oranges", direction = 1, labels = percent,
+    na.value = "grey90", name = "Dominican\nshare"
+  ) +
+  theme_void(base_size = 11) +
+  theme(legend.position = "inside",
+        legend.position.inside = c(0.15, 0.78))
+
+p_nyc_bar <- ggplot(top_ntas,
+                    aes(dom_share, fct_reorder(nta_name, dom_share))) +
+  geom_col_interactive(aes(tooltip = tip, data_id = nta_code),
+                       fill = "#d95f02") +
+  scale_x_continuous(labels = percent, expand = expansion(c(0, 0.05))) +
+  labs(x = "Share of residents", y = NULL) +
+  theme_clean(base_size = 11) +
+  theme(axis.line.x = element_line(colour = "grey30", linewidth = 0.4),
+        axis.ticks.x = element_line(colour = "grey30", linewidth = 0.4))
+
+girafe(
+  ggobj = p_nyc_map + p_nyc_bar +
+    plot_layout(widths = c(1.4, 1)) +
+    plot_annotation(
+      title = "Upper Manhattan and the West Bronx are the heart of Dominican New York",
+      subtitle = "Dominican share of residents by NTA; 15 highest-share neighborhoods at right",
+      caption = "Source: ACS 2020-2024 (table B03001) aggregated to 2020 NTAs. Grey: fewer than 500 residents.",
+      theme = theme(plot.title = element_text(hjust = 0),
+                    plot.caption = element_text(hjust = 0))
+    ),
+  width_svg = 11, height_svg = 7,
+  options = list(
+    opts_hover(css = "fill:#7f2704;stroke:black;"),
+    opts_hover_inv(css = "opacity:0.4;")
+  )
+)
+```
+
+
+## Conclusion
+
+Through the systematic integration of demographic, geographic, and property-level datasets, this study establishes an empirical framework for understanding Dominican-American settlement patterns across the United States and New York City.
+
+The national analysis provides insight into broader geographic concentration, while the neighborhood-level assessment illustrates the spatial distribution of Dominican-American communities within a complex urban environment. Collectively, these findings demonstrate the analytical significance of integrating demographic estimates with spatial and infrastructural characteristics when examining immigrant-origin communities.
+
+## AI Usage Statement
+
+::: {.callout-note title="AI Usage Statement" collapse="true"}
+
+I utilized ChatGPT to support the development of this project, particularly in troubleshooting R code, clarifying spatial analysis methodologies, structuring the analytical workflow.
+
+The quantitative findings and visualizations are derived from the R-based analysis of the American Community Survey, NYC Neighborhood Tabulation Areas, and PLUTO datasets. I reviewed the analytical methodology, code implementation, and interpretation of the findings to ensure consistency with the objectives of the assignment.
+
+:::
