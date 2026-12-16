@@ -1,0 +1,738 @@
+---
+title: "Neighborhood Health, Healthcare Access, and COVID-19 Mortality in New York City"
+subtitle: "STA 9750 Final Project — Individual Report (Specific Question 3)"
+author: "Leonard Kiplagat"
+date: "December 17, 2026"
+format:
+  html:
+    toc: true
+    toc-location: left
+    number-sections: true
+    code-fold: true
+    code-summary: "Show code"
+    code-tools: true
+    df-print: paged
+    theme: cosmo
+    fig-width: 8
+    fig-height: 5
+bibliography: references.bib
+execute:
+  warning: false
+  message: false
+---
+
+::: {.callout-note}
+## Where this fits
+
+This report answers **Specific Question 3 (SQ3)** of our team project. The team's
+[summary report](summary_report.html) combines it with the other specific questions
+to answer our overarching question.
+:::
+
+# Introduction
+
+**Overarching question (OQ).** *What neighborhood characteristics are associated with
+geographic differences in COVID-19 mortality across New York City?*
+
+**Specific question 3 (SQ3).** *How are neighborhood health and healthcare access
+associated with COVID-19 mortality across NYC?*
+
+Between March 2020 and today, NYC Health has recorded more than 46,000 COVID-19 deaths.
+Those deaths were not spread evenly. Some neighborhoods lost more than 1,000 residents per
+100,000; others lost fewer than 100. My teammates study the economic, housing, and
+temporal sides of that gap. SQ3 asks a different question: **were some neighborhoods
+already sicker, or less connected to care, before the virus arrived?**
+
+This matters for the OQ because health is the channel through which many other
+neighborhood characteristics plausibly act. Poverty, crowding, and density may raise the
+chance of *infection*, but chronic disease and weak access to care raise the chance that
+an infection becomes a *death*. If neighborhood health explains much of the variation in
+mortality, then preparedness planning should target chronic disease and insurance
+coverage, not only transmission.
+
+I measure two things:
+
+* **Health burden**: the share of adults with coronary heart disease (CHD), COPD, high
+  blood pressure, diabetes, obesity, and current smoking.
+* **Healthcare access**: the share of adults aged 18–64 without health insurance, and the
+  share with a routine checkup in the past year.
+
+Separating the two matters for policy. A city cannot quickly reduce the number of
+residents with heart disease, but it can widen insurance coverage and outreach in a
+matter of months. If access has its own effect beyond disease burden, it is the more
+actionable lever.
+
+# Prior work
+
+Individual-level studies established early that pre-existing conditions predict COVID-19
+death. In a case series of 5,700 patients hospitalized in the NYC area in spring 2020,
+the most common comorbidities were hypertension (57%), obesity (42%), and diabetes (34%)
+[@richardson2020]. In 17 million English adults, the OpenSAFELY study linked COVID-19
+death to older age, deprivation, diabetes, severe asthma, and other conditions
+[@williamson2020].
+
+Neighborhood-level NYC studies focus mostly on social and economic factors. Wadhera et
+al. [@wadhera2020] found death rates in the Bronx nearly twice those in Manhattan, and
+called for work on the role of comorbid illness. Zhong et al. [@zhong2022], working with
+the same 177 modified ZCTAs we use, found that areas with more residents aged 75 and older
+had higher death rates in both early waves. De and Price [@deprice2021] linked crowding
+and high-risk occupations to infection and mortality. Ghosh et al. [@ghosh2021] used CDC
+chronic-disease estimates, but only as *control variables* in a study of crowding and
+emergency visits.
+
+**The gap.** Prior NYC work either treats health as a nuisance control or studies it
+only at the patient level. SQ3 puts neighborhood health and access at the center, uses
+cumulative deaths across the whole pandemic, and explicitly separates health effects
+from **age**, the most obvious confounder.
+
+# Data acquisition
+
+```{r}
+#| label: setup
+#| code-summary: "Packages and helper functions"
+
+# Install any missing packages, then load them
+pkgs <- c("tidyverse", "httr2", "jsonlite", "sf", "leaflet", "gt", "scales")
+missing_pkgs <- setdiff(pkgs, rownames(installed.packages()))
+if (length(missing_pkgs) > 0) install.packages(missing_pkgs)
+invisible(lapply(pkgs, library, character.only = TRUE))
+
+dir.create("data/sq3", recursive = TRUE, showWarnings = FALSE)
+
+# A consistent look for every figure in this report
+theme_sq3 <- function() {
+  theme_minimal(base_size = 13) +
+    theme(plot.title = element_text(face = "bold"),
+          plot.title.position = "plot",
+          panel.grid.minor = element_blank(),
+          legend.position = "bottom")
+}
+col_health <- "#6C5CE7"   # chronic conditions
+col_access <- "#E17055"   # healthcare access
+col_other  <- "#636E72"   # demographic / economic
+
+#' Shared gt styling: no rule above the title, left-aligned title and subtitle
+style_gt <- function(tbl) {
+  tbl |>
+    tab_options(table.border.top.style = "hidden",
+                heading.align = "left")
+}
+
+#' Download a file once and reuse the local copy afterwards
+cached_download <- function(url, file) {
+  path <- file.path("data/sq3", file)
+  if (!file.exists(path)) {
+    request(url) |> req_retry(max_tries = 3) |> req_perform(path = path)
+  }
+  path
+}
+
+#' Query the CDC Socrata (SODA) API and cache the JSON result
+#'
+#' @param resource Socrata dataset id, e.g. "c76y-7pzg"
+#' @param select,where SoQL clauses
+#' @param file local cache file name
+fetch_socrata <- function(resource, select, where, file) {
+  path <- file.path("data/sq3", file)
+  if (!file.exists(path)) {
+    request(paste0("https://data.cdc.gov/resource/", resource, ".json")) |>
+      req_url_query(`$select` = select, `$where` = where, `$limit` = 50000) |>
+      req_retry(max_tries = 3) |>
+      req_perform(path = path)
+  }
+  fromJSON(path) |> as_tibble()
+}
+
+#' SoQL "in" list from a character vector
+soql_in <- function(x) paste0("'", x, "'", collapse = ",")
+```
+
+I use four public sources, all retrieved programmatically:
+
+1. **NYC Health COVID-19 totals by MODZCTA**: cumulative deaths and population
+   denominators for all 177 modified ZIP Code Tabulation Areas (static file on GitHub).
+2. **NYC Health ZCTA-to-MODZCTA crosswalk**: which ZCTAs make up each MODZCTA.
+3. **CDC PLACES, ZCTA data, 2022 release** (Socrata API): model-based adult prevalence
+   of each health and access measure. The 2022 release is built on **2020 survey data**,
+   so it describes neighborhoods as the pandemic began.
+4. **CDC Non-Medical Factor Measures for ZCTA** (Socrata API): the share of residents
+   aged 65+ and the share below 150% of the poverty line (ACS 2017–2021).
+
+```{r}
+#| label: acquire
+
+nyc_base <- "https://raw.githubusercontent.com/nychealth/coronavirus-data/master/"
+
+covid <- read_csv(
+  cached_download(paste0(nyc_base, "totals/data-by-modzcta.csv"), "data-by-modzcta.csv"),
+  col_types = cols(MODIFIED_ZCTA = col_character())
+) |>
+  select(modzcta = MODIFIED_ZCTA, neighborhood = NEIGHBORHOOD_NAME,
+         borough = BOROUGH_GROUP, pop = POP_DENOMINATOR,
+         deaths = COVID_DEATH_COUNT, published_rate = COVID_DEATH_RATE)
+
+crosswalk <- read_csv(
+  cached_download(paste0(nyc_base, "Geography-resources/ZCTA-to-MODZCTA.csv"),
+                  "zcta_to_modzcta.csv"),
+  col_types = cols(.default = col_character())
+) |>
+  rename(zcta = ZCTA, modzcta = MODZCTA)
+
+places_measures <- c("access2", "checkup", "chd", "copd", "bphigh",
+                     "diabetes", "obesity", "csmoking")
+
+places_raw <- fetch_socrata(
+  resource = "c76y-7pzg",   # PLACES ZCTA (GIS format), 2022 release
+  select   = paste(c("zcta5", "totalpopulation",
+                     paste0(places_measures, "_crudeprev")), collapse = ","),
+  where    = paste0("zcta5 in(", soql_in(crosswalk$zcta), ")"),
+  file     = "places_2022_nyc.json"
+)
+
+acs_raw <- fetch_socrata(
+  resource = "bumh-rgsq",   # Non-medical factor measures for ZCTA
+  select   = "locationname,measureid,data_value,totalpopulation",
+  where    = paste0("measureid in('AGE65','POV150') AND locationname in(",
+                    soql_in(crosswalk$zcta), ")"),
+  file     = "acs_nonmedical_nyc.json"
+)
+```
+
+# Data processing and quality control
+
+## Matching ZCTAs to MODZCTAs
+
+The hardest processing step is geographic. NYC Health reports deaths for 177
+**MODZCTAs**, while CDC reports health estimates for Census **ZCTAs**. Most MODZCTAs
+contain a single ZCTA, but some combine several (often tiny ZCTAs covering one office
+building). I use the official crosswalk and take a **population-weighted average** of
+each measure across a MODZCTA's ZCTAs, so a ZCTA with 20,000 adults counts more than one
+with 50.
+
+```{r}
+#| label: process
+
+#' Population-weighted average of ZCTA-level measures within each MODZCTA
+to_modzcta <- function(df, pop_col, measures) {
+  df |>
+    inner_join(crosswalk, by = "zcta") |>
+    filter(.data[[pop_col]] > 0) |>
+    group_by(modzcta) |>
+    summarise(n_zcta = n(),
+              across(all_of(measures), \(x) weighted.mean(x, .data[[pop_col]])),
+              .groups = "drop")
+}
+
+places <- places_raw |>
+  rename(zcta = zcta5) |>
+  rename_with(\(x) str_remove(x, "_crudeprev")) |>
+  mutate(across(-zcta, as.numeric)) |>
+  to_modzcta("totalpopulation", places_measures)
+
+acs <- acs_raw |>
+  mutate(data_value = as.numeric(data_value),
+         totalpopulation = as.numeric(totalpopulation)) |>
+  group_by(zcta = locationname) |>
+  summarise(totalpopulation = first(totalpopulation),
+            age65  = first(data_value[measureid == "AGE65"]),
+            pov150 = first(data_value[measureid == "POV150"]),
+            .groups = "drop") |>
+  to_modzcta("totalpopulation", c("age65", "pov150"))
+
+sq3 <- covid |>
+  left_join(places |> rename(n_zcta_places = n_zcta), by = "modzcta") |>
+  left_join(acs |> select(-n_zcta), by = "modzcta") |>
+  mutate(death_rate = deaths / pop * 1e5,
+         log_rate   = log(death_rate),
+         borough    = factor(borough))
+
+write_csv(sq3, "data/sq3/sq3_analysis_data.csv")
+```
+
+## Quality checks
+
+```{r}
+#| label: qc
+
+qc <- tibble(
+  check = c("MODZCTAs in NYC Health file",
+            "MODZCTAs matched to PLACES",
+            "MODZCTAs matched to ACS age/poverty",
+            "MODZCTAs built from 2+ ZCTAs (PLACES)",
+            "Max |recomputed − published death rate|",
+            "MODZCTAs with fewer than 10 deaths",
+            "MODZCTAs with population under 10,000"),
+  value = c(nrow(sq3),
+            sum(!is.na(sq3$chd)),
+            sum(!is.na(sq3$age65)),
+            sum(sq3$n_zcta_places > 1, na.rm = TRUE),
+            round(max(abs(sq3$death_rate - sq3$published_rate)), 3),
+            sum(sq3$deaths < 10),
+            sum(sq3$pop < 1e4))
+)
+
+qc |>
+  gt() |>
+  style_gt() |>
+  cols_label(check = "Quality check", value = "Result") |>
+  tab_header(title = "Data quality summary") |>
+  fmt_number(columns = value, decimals = 0, rows = value == round(value)) |>
+  tab_options(table.width = pct(80))
+```
+
+Every MODZCTA matched to both CDC sources, so no neighborhood is dropped. I recomputed
+each death rate from counts and population and checked it against NYC Health's
+published rate; the largest gap is a rounding difference, which confirms that I am
+reading the columns correctly.
+
+**Recording quality.** NYC Health's cumulative counts include confirmed and probable
+COVID-19 deaths. Unlike the monthly data used in SQ1, the cumulative totals are not
+suppressed, so there are no missing values.
+
+**Sampling quality.** The weakest point is that PLACES values are **not direct
+measurements**. CDC estimates them with multilevel regression and poststratification:
+it fits a model to national survey (BRFSS) responses, using individual age, sex,
+race/ethnicity, and education plus county poverty, then projects it onto each ZCTA's
+population [@greenlund2022; @cdcplaces]. Two consequences follow. First, PLACES values
+are smooth and partly driven by demographics, which inflates correlations among health
+measures. Second, because age is a model input, **some of a neighborhood's estimated
+heart disease is simply its age structure.** This is why I control for age explicitly
+below.
+
+**Outliers.** Seven MODZCTAs had fewer than 10 deaths. The Financial District's 10005
+(1 death, about 8,800 residents) has a rate of 11 per 100,000. That is a real value, not
+an error, but on the log scale it becomes an extreme low point. Rather than delete such
+areas, I keep them and check whether the results depend on them (Section 6.4).
+
+# Exploratory data analysis
+
+```{r}
+#| label: fig-dist
+#| fig-cap: "Death rates are right-skewed. On the log scale they are roughly symmetric, apart from a few tiny Lower Manhattan MODZCTAs with only 1–3 deaths."
+#| fig-height: 4
+
+sq3 |>
+  select(death_rate, log_rate) |>
+  pivot_longer(everything()) |>
+  mutate(name = recode(name, death_rate = "Deaths per 100,000",
+                       log_rate = "log(deaths per 100,000)")) |>
+  ggplot(aes(value)) +
+  geom_histogram(bins = 30, fill = col_health, alpha = 0.8) +
+  facet_wrap(~name, scales = "free_x") +
+  labs(title = "Distribution of cumulative COVID-19 death rates, 177 MODZCTAs",
+       x = NULL, y = "Number of MODZCTAs") +
+  theme_sq3()
+```
+
+Cumulative death rates range from 11 to 1,613 per 100,000 (median 516). The
+distribution is right-skewed, so I model the **log** of the rate, as SQ2 does. A
+coefficient then reads as an approximate *percent* change in mortality, which is also
+easier to explain to non-specialists.
+
+```{r}
+#| label: borough-table
+
+sq3 |>
+  group_by(Borough = borough) |>
+  summarise(`Deaths per 100k` = sum(deaths) / sum(pop) * 1e5,
+            `CHD (%)` = weighted.mean(chd, pop),
+            `Uninsured 18–64 (%)` = weighted.mean(access2, pop),
+            `Aged 65+ (%)` = weighted.mean(age65, pop)) |>
+  arrange(desc(`Deaths per 100k`)) |>
+  gt() |>
+  style_gt() |>
+  fmt_number(columns = -Borough, decimals = 1) |>
+  tab_header(title = "Borough profiles (population-weighted)") |>
+  data_color(columns = `Deaths per 100k`, palette = c("white", col_health))
+```
+
+Manhattan stands out: it has the **oldest** population but the **lowest** death rate
+(395 per 100,000, against about 610 in the Bronx and Queens). That alone tells us age
+cannot be the whole story.
+
+```{r}
+#| label: fig-masking
+#| fig-cap: "Uninsured neighborhoods tend to be younger (lighter points). Because younger areas have lower COVID-19 mortality, age hides part of the link between lack of insurance and death."
+
+ggplot(sq3, aes(access2, death_rate, colour = age65)) +
+  geom_point(size = 2.4, alpha = 0.85) +
+  geom_smooth(method = "lm", se = FALSE, colour = "grey30", linewidth = 0.7) +
+  scale_y_log10(labels = comma) +
+  scale_colour_viridis_c(option = "magma", direction = -1, name = "% aged 65+") +
+  labs(title = "Lack of insurance and mortality, coloured by age structure",
+       x = "Adults 18–64 without health insurance (%)",
+       y = "Deaths per 100,000 (log scale)") +
+  theme_sq3()
+```
+
+**A non-obvious pattern: age masks the effect of access.** On its own, the uninsured
+rate is the *weakest* correlate of mortality (r = 0.37). But uninsured neighborhoods are
+younger (r = −0.36 between the uninsured share and the 65+ share), and younger
+neighborhoods lost fewer people. In @fig-masking the young, heavily uninsured areas
+(light points, right side) sit lower than they would if their residents were older.
+Once age is held constant, the partial correlation between lack of insurance and log
+mortality jumps from 0.45 to **0.75**. This pattern shapes the models in Section 6.
+
+```{r}
+#| label: fig-corrmat
+#| fig-cap: "The six chronic-condition estimates are strongly inter-correlated, partly because PLACES models them from the same demographic inputs."
+#| fig-height: 6
+
+vars <- c(chd = "Heart disease", copd = "COPD", bphigh = "High BP",
+          diabetes = "Diabetes", obesity = "Obesity", csmoking = "Smoking",
+          checkup = "Checkup", access2 = "Uninsured", age65 = "Aged 65+",
+          pov150 = "Poverty")
+
+cor(sq3[names(vars)]) |>
+  as_tibble(rownames = "x") |>
+  pivot_longer(-x, names_to = "y", values_to = "r") |>
+  mutate(across(c(x, y), \(v) factor(vars[v], levels = vars))) |>
+  ggplot(aes(x, fct_rev(y), fill = r)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = number(r, accuracy = 0.01)), size = 3) +
+  scale_fill_gradient2(low = col_access, mid = "white", high = col_health,
+                       limits = c(-1, 1)) +
+  labs(title = "Correlations among neighborhood predictors", x = NULL, y = NULL) +
+  theme_sq3() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+The chronic-condition measures move together (CHD and COPD: r = 0.90). Putting all of
+them in one regression would make individual coefficients unstable, so my models
+include only **one** health-burden measure at a time.
+
+# Analysis
+
+## Which indicators track mortality? (bootstrap correlations)
+
+```{r}
+#| label: boot-cor
+
+set.seed(9750)
+
+#' Percentile bootstrap confidence interval for a Pearson correlation
+boot_cor_ci <- function(x, y, B = 2000) {
+  n <- length(x)
+  draws <- replicate(B, { i <- sample.int(n, n, replace = TRUE); cor(x[i], y[i]) })
+  quantile(draws, c(0.025, 0.975))
+}
+
+cor_tbl <- tibble(var = setdiff(names(vars), "pov150")) |>
+  mutate(r  = map_dbl(var, \(v) cor(sq3[[v]], sq3$death_rate)),
+         ci = map(var, \(v) boot_cor_ci(sq3[[v]], sq3$death_rate)),
+         lo = map_dbl(ci, 1), hi = map_dbl(ci, 2),
+         label = vars[var],
+         type = case_when(var %in% c("access2", "checkup") ~ "Healthcare access",
+                          var == "age65" ~ "Age (comparison)",
+                          TRUE ~ "Chronic condition"))
+```
+
+```{r}
+#| label: fig-cor
+#| fig-cap: "Correlation of each indicator with cumulative COVID-19 deaths per 100,000, with 95% bootstrap intervals (2,000 resamples)."
+
+ggplot(cor_tbl, aes(r, fct_reorder(label, r), colour = type)) +
+  geom_errorbar(aes(xmin = lo, xmax = hi), width = 0.25, linewidth = 0.8,
+                orientation = "y") +
+  geom_point(size = 3.5) +
+  scale_colour_manual(values = c("Chronic condition" = col_health,
+                                 "Healthcare access" = col_access,
+                                 "Age (comparison)" = col_other), name = NULL) +
+  scale_x_continuous(limits = c(0, 1)) +
+  labs(title = "Chronic disease tracks COVID-19 mortality more closely than access or age",
+       x = "Pearson correlation with deaths per 100,000", y = NULL) +
+  theme_sq3()
+```
+
+Every indicator is positively associated with mortality, and no bootstrap interval
+includes zero. Coronary heart disease is strongest (r = 0.83, 95% CI
+`r number(cor_tbl$lo[cor_tbl$var == "chd"], 0.01)`–`r number(cor_tbl$hi[cor_tbl$var == "chd"], 0.01)`),
+followed by COPD and high blood pressure (both about 0.73). Lack of insurance is
+weakest (r = 0.37). Notably, **heart disease predicts mortality far better than the
+share of residents aged 65+** (r = 0.45), even though PLACES uses age to build its
+estimates.
+
+The routine-checkup result looks paradoxical: more checkups, more deaths. Checkup rates
+are highest where residents are older and have more chronic illness to manage, so the
+checkup rate is better read as a marker of a **medically complex population** than as a
+measure of good access.
+
+## Model comparison with cross-validation
+
+I compare seven linear models of log mortality. Besides R², I report **10-fold
+cross-validated RMSE** (averaged over 20 random fold assignments), which shows how
+well each model predicts neighborhoods it has not seen. Lower is better.
+
+```{r}
+#| label: cv
+
+#' Repeated k-fold cross-validated RMSE for a linear model
+cv_rmse <- function(formula, data, k = 10, reps = 20) {
+  mse <- map_dbl(seq_len(reps), function(r) {
+    folds <- sample(rep_len(seq_len(k), nrow(data)))
+    sq_err <- map(seq_len(k), function(f) {
+      fit  <- lm(formula, data = data[folds != f, ])
+      test <- data[folds == f, ]
+      (test$log_rate - predict(fit, newdata = test))^2
+    })
+    mean(unlist(sq_err))
+  })
+  sqrt(mean(mse))
+}
+
+models <- tribble(
+  ~model,                          ~formula,
+  "Age only",                      log_rate ~ age65,
+  "Access only",                   log_rate ~ access2 + checkup,
+  "Access + heart disease",        log_rate ~ access2 + checkup + chd,
+  "Age + uninsured",               log_rate ~ age65 + access2,
+  "Age + access",                  log_rate ~ age65 + access2 + checkup,
+  "Age + access + heart disease",  log_rate ~ age65 + access2 + checkup + chd,
+  "Above + poverty (SQ2 link)",    log_rate ~ age65 + pov150 + access2 + checkup + chd
+)
+
+set.seed(9750)
+model_tbl <- models |>
+  mutate(fit    = map(formula, \(f) lm(f, data = sq3)),
+         r2     = map_dbl(fit, \(m) summary(m)$r.squared),
+         adj_r2 = map_dbl(fit, \(m) summary(m)$adj.r.squared),
+         cv     = map_dbl(formula, \(f) cv_rmse(f, sq3)))
+
+selected <- "Age + access + heart disease"
+
+model_tbl |>
+  select(model, r2, adj_r2, cv) |>
+  gt() |>
+  style_gt() |>
+  cols_label(model = "Model (outcome: log deaths per 100,000)", r2 = "R²",
+             adj_r2 = "Adj. R²", cv = "CV RMSE") |>
+  fmt_number(columns = c(r2, adj_r2, cv), decimals = 3) |>
+  tab_style(style = list(cell_fill(color = "#E8E4FB"), cell_text(weight = "bold")),
+            locations = cells_body(rows = model == selected)) |>
+  tab_header(title = "Comparing models of neighborhood COVID-19 mortality",
+             subtitle = "Highlighted row: selected model") |>
+  tab_source_note("CV RMSE: 10-fold cross-validation repeated 20 times, log scale.")
+```
+
+Three points stand out:
+
+1. **Age alone explains little** (R² = 0.22). Access alone explains much more
+   (R² = 0.61).
+2. **Adding age to access** lifts R² to 0.78. This is the masking effect from
+   @fig-masking: once age is held constant, access does far more work.
+3. **Adding heart disease** gives the best model (R² = 0.80, the lowest CV RMSE). Adding
+   poverty on top changes almost nothing, and poverty itself becomes insignificant
+   (p = 0.30). This suggests much of the poverty association found in SQ2 runs **through**
+   health and access.
+
+The cross-validated errors follow the same order as R², so the better models are not
+simply overfitting 177 data points. The selected model's typical prediction error on the
+log scale (about `r number(model_tbl$cv[model_tbl$model == selected], 0.01)`) is roughly half
+that of the age-only model (`r number(model_tbl$cv[model_tbl$model == "Age only"], 0.01)`).
+
+## The selected model
+
+```{r}
+#| label: final-model
+
+final_fit <- lm(log_rate ~ age65 + access2 + checkup + chd, data = sq3)
+
+std_fit <- sq3 |>
+  mutate(across(c(log_rate, age65, access2, checkup, chd), \(x) as.numeric(scale(x)))) |>
+  lm(log_rate ~ age65 + access2 + checkup + chd, data = _)
+
+pred_vars <- c("age65", "access2", "checkup", "chd")
+vif <- diag(solve(cor(sq3[pred_vars])))
+
+set.seed(9750)
+boot_coefs <- map_dfr(1:2000, function(b) {
+  i <- sample.int(nrow(sq3), replace = TRUE)
+  as_tibble_row(coef(lm(log_rate ~ age65 + access2 + checkup + chd, data = sq3[i, ])))
+})
+
+coef_tbl <- tibble(
+  term      = pred_vars,
+  label     = c("Aged 65+ (%)", "Uninsured 18–64 (%)", "Routine checkup (%)",
+                "Coronary heart disease (%)"),
+  estimate  = coef(final_fit)[pred_vars],
+  pct       = (exp(estimate) - 1) * 100,
+  boot_lo   = map_dbl(pred_vars, \(v) quantile(boot_coefs[[v]], 0.025)),
+  boot_hi   = map_dbl(pred_vars, \(v) quantile(boot_coefs[[v]], 0.975)),
+  std_beta  = coef(std_fit)[pred_vars],
+  p_value   = summary(final_fit)$coefficients[pred_vars, 4],
+  vif       = vif[pred_vars]
+)
+
+coef_tbl |>
+  select(-term) |>
+  gt() |>
+  style_gt() |>
+  cols_label(label = "Predictor", estimate = "Coefficient",
+             pct = "% change in mortality per 1-pt increase",
+             boot_lo = "Bootstrap 95% CI (low)", boot_hi = "(high)",
+             std_beta = "Standardized β", p_value = "p-value", vif = "VIF") |>
+  fmt_number(columns = c(estimate, boot_lo, boot_hi), decimals = 4) |>
+  fmt_number(columns = c(pct, std_beta, vif), decimals = 2) |>
+  fmt_scientific(columns = p_value, decimals = 1) |>
+  tab_header(title = "Selected model: log(deaths per 100,000)",
+             subtitle = paste0("R² = ", number(summary(final_fit)$r.squared, 0.001),
+                               ", n = 177 MODZCTAs"))
+```
+
+The selected model is
+
+$$
+\widehat{\log(\text{deaths per }100\text{k})} = 0.165 + 0.0380\,\text{Age65} + 0.0335\,\text{Uninsured} + 0.0527\,\text{Checkup} + 0.159\,\text{CHD}.
+$$
+
+Holding the other factors constant:
+
+* Each extra percentage point of **uninsured** adults is associated with about **3.4%**
+  higher mortality. Moving from a neighborhood at the 25th percentile of uninsurance
+  (10.9%) to one at the 75th (20.0%) predicts roughly **36% more deaths**.
+* Each extra percentage point of **heart disease** prevalence is associated with about
+  **17%** higher mortality. Over its interquartile range (4.5% to 5.7%), that is about 21%.
+* All four predictors have similar standardized effects (0.31–0.36), and every
+  bootstrap interval excludes zero. All VIFs are below 5.
+
+**Access matters as much as burden once age is handled.** In the model without age
+(the one on our presentation slide), heart disease's standardized effect was about four
+times that of uninsurance. With age included, the two are roughly equal. Lack of
+insurance is not a weak factor; its effect was being hidden by the youth of uninsured
+neighborhoods.
+
+## Robustness
+
+```{r}
+#| label: robust
+
+cooks <- cooks.distance(final_fit)
+influential <- cooks > 4 / nrow(sq3)
+
+robust_fits <- list(
+  "Main model"                     = final_fit,
+  "Population-weighted"            = lm(formula(final_fit), data = sq3, weights = pop),
+  "Drop influential points"        = lm(formula(final_fit), data = sq3[!influential, ]),
+  "Population ≥ 10,000 only"       = lm(formula(final_fit), data = filter(sq3, pop >= 1e4)),
+  "Add borough fixed effects"      = lm(update(formula(final_fit), . ~ . + borough), data = sq3)
+)
+
+imap_dfr(robust_fits, \(m, nm) tibble(
+  Specification = nm,
+  `Uninsured`   = coef(m)["access2"],
+  `Heart disease` = coef(m)["chd"],
+  `Aged 65+`    = coef(m)["age65"],
+  `R²`          = summary(m)$r.squared,
+  n             = nobs(m)
+)) |>
+  gt() |>
+  style_gt() |>
+  fmt_number(columns = c(Uninsured, `Heart disease`, `Aged 65+`), decimals = 4) |>
+  fmt_number(columns = `R²`, decimals = 3) |>
+  tab_header(title = "Coefficients under alternative specifications")
+```
+
+The conclusions hold across all five specifications. The most influential points (by
+Cook's distance) are tiny MODZCTAs with only 1–3 deaths: 10005 and 10282 in Lower
+Manhattan and 11109 in Long Island City. Dropping influential points, keeping only
+neighborhoods of 10,000+ residents, or weighting by population moves the coefficients
+modestly but changes no sign or conclusion. With borough fixed effects, the Bronx
+coefficient is negative and significant: **given its age, health and access profile, the
+Bronx had fewer deaths than the model predicts**. Factors outside the model, such as
+hospital capacity or the timing of the first wave, could explain this, and it deserves
+further study.
+
+## Where are the vulnerable neighborhoods?
+
+```{r}
+#| label: map
+#| fig-cap: "Interactive map: switch layers to compare death rates with heart-disease prevalence and the uninsured share."
+
+modzcta_sf <- st_read(
+  cached_download(paste0(nyc_base, "Geography-resources/MODZCTA_2010_WGS1984.geo.json"),
+                  "modzcta.geojson"),
+  quiet = TRUE
+) |>
+  rename(modzcta = MODZCTA) |>
+  inner_join(sq3, by = "modzcta")
+
+pal_rate  <- colorQuantile("Purples", modzcta_sf$death_rate, n = 5)
+pal_chd   <- colorQuantile("Purples", modzcta_sf$chd, n = 5)
+pal_unins <- colorQuantile("Oranges", modzcta_sf$access2, n = 5)
+
+popup <- sprintf(
+  "<b>%s</b> (%s)<br>Deaths per 100k: %s<br>Heart disease: %.1f%%<br>Uninsured: %.1f%%<br>Aged 65+: %.1f%%",
+  modzcta_sf$neighborhood, modzcta_sf$modzcta, comma(modzcta_sf$death_rate, 1),
+  modzcta_sf$chd, modzcta_sf$access2, modzcta_sf$age65
+)
+
+leaflet(modzcta_sf) |>
+  addProviderTiles(providers$CartoDB.Positron) |>
+  addPolygons(group = "Deaths per 100k", fillColor = ~pal_rate(death_rate),
+              fillOpacity = 0.75, weight = 0.5, color = "white", popup = popup) |>
+  addPolygons(group = "Heart disease", fillColor = ~pal_chd(chd),
+              fillOpacity = 0.75, weight = 0.5, color = "white", popup = popup) |>
+  addPolygons(group = "Uninsured", fillColor = ~pal_unins(access2),
+              fillOpacity = 0.75, weight = 0.5, color = "white", popup = popup) |>
+  addLayersControl(baseGroups = c("Deaths per 100k", "Heart disease", "Uninsured"),
+                   options = layersControlOptions(collapsed = FALSE)) |>
+  addLegend(pal = pal_rate, values = ~death_rate, title = "Quintile",
+            position = "bottomright")
+```
+
+The map shows two different kinds of vulnerable neighborhood. Southern Brooklyn
+(Coney Island, Brighton Beach) and Flushing combine high heart-disease burden with
+older residents, and had some of the city's highest death rates. Parts of the South
+Bronx and central Queens (Mott Haven, Corona) instead combine very high uninsurance
+with young populations, and still had above-median mortality. The two groups would
+need different interventions: chronic-disease management for the first, coverage and
+outreach for the second.
+
+# Limitations
+
+* **Ecological inference.** These are neighborhood averages. They do not show that
+  uninsured *individuals* died at higher rates, only that neighborhoods with more
+  uninsured residents did.
+* **Modeled health data.** PLACES values are model-based estimates that use age and
+  other demographics, so their uncertainty is not reflected in my standard errors, and
+  health and age effects cannot be fully separated.
+* **Crude death rates.** NYC Health does not publish age-adjusted rates by MODZCTA. My
+  65+ control is coarse and misses differences among the 75+ and 85+ groups, where
+  COVID-19 risk is highest [@zhong2022]. Some of the positive checkup coefficient likely
+  reflects this leftover age structure.
+* **Timing.** Deaths are cumulative from 2020 to the present, while health measures
+  describe 2020. Neighborhoods changed over the pandemic, for example through vaccination
+  and population moves.
+* **Denominators.** Population counts in the small Financial District and Long Island City
+  MODZCTAs may not reflect who actually lived there during 2020.
+
+# Conclusion
+
+**SQ3 answer.** Neighborhoods that were sicker and less insured before the pandemic
+suffered more COVID-19 deaths. Chronic disease, especially heart disease, is the single
+strongest correlate of mortality. Once age is taken into account, **lack of health
+insurance matters about as much as disease burden**: a jump from low to high uninsurance
+predicts roughly a third more deaths. Together, age, access, and heart disease explain
+80% of the variation in mortality across NYC's 177 neighborhoods.
+
+**Tie-back to the OQ.** Neighborhood health is not a separate story from the economic
+and housing factors my teammates study. It is part of the pathway. Adding poverty to my
+model adds almost nothing once health and access are included, which suggests that much
+of the economic gradient in COVID-19 mortality (SQ2) runs through the bodies and
+insurance status of the people who live there. For public health planning, the lesson is
+that **pandemic preparedness starts long before a pandemic**: managing chronic disease
+and closing coverage gaps in the most vulnerable neighborhoods are mortality
+interventions in their own right.
+
+**Next steps.** Three extensions would strengthen this analysis. First, age-specific
+population counts from the ACS would allow properly age-standardized death rates
+instead of a single 65+ control. Second, a spatial regression would test whether
+neighboring MODZCTAs share unexplained risk, which ordinary regression assumes away.
+Third, combining these health measures with my teammates' income, crowding, and density
+variables in one model would show which pathway carries the most weight once all of
+them are considered together.
+
+# References {.unnumbered}
+
+::: {#refs}
+:::
