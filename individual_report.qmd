@@ -25,7 +25,7 @@ execute:
 ## Where this fits
 
 This report answers **Specific Question 3 (SQ3)** of our team project. The team's
-[summary report](summary_report.html) combines it with the other specific questions
+[summary report](https://e2gar.github.io/STA9750-2026-FALL/summary_report.html) combines it with the other specific questions
 to answer our overarching question.
 :::
 
@@ -667,17 +667,46 @@ popup <- sprintf(
 )
 
 leaflet(modzcta_sf) |>
-  addProviderTiles(providers$CartoDB.Positron) |>
-  addPolygons(group = "Deaths per 100k", fillColor = ~pal_rate(death_rate),
-              fillOpacity = 0.75, weight = 0.5, color = "white", popup = popup) |>
-  addPolygons(group = "Heart disease", fillColor = ~pal_chd(chd),
-              fillOpacity = 0.75, weight = 0.5, color = "white", popup = popup) |>
-  addPolygons(group = "Uninsured", fillColor = ~pal_unins(access2),
-              fillOpacity = 0.75, weight = 0.5, color = "white", popup = popup) |>
-  addLayersControl(baseGroups = c("Deaths per 100k", "Heart disease", "Uninsured"),
-                   options = layersControlOptions(collapsed = FALSE)) |>
-  addLegend(pal = pal_rate, values = ~death_rate, title = "Quintile",
-            position = "bottomright")
+  addProviderTiles(providers$Esri.WorldGrayCanvas) |>
+  addPolygons(
+    group = "Deaths per 100k",
+    fillColor = ~pal_rate(death_rate),
+    fillOpacity = 0.75,
+    weight = 0.5,
+    color = "white",
+    popup = popup
+  ) |>
+  addPolygons(
+    group = "Heart disease",
+    fillColor = ~pal_chd(chd),
+    fillOpacity = 0.75,
+    weight = 0.5,
+    color = "white",
+    popup = popup
+  ) |>
+  addPolygons(
+    group = "Uninsured",
+    fillColor = ~pal_unins(access2),
+    fillOpacity = 0.75,
+    weight = 0.5,
+    color = "white",
+    popup = popup
+  ) |>
+  addLayersControl(
+    baseGroups = c(
+      "Deaths per 100k",
+      "Heart disease",
+      "Uninsured"
+    ),
+    options = layersControlOptions(collapsed = FALSE)
+  ) |>
+  hideGroup(c("Heart disease", "Uninsured")) |>
+  addLegend(
+    pal = pal_rate,
+    values = ~death_rate,
+    title = "Quintile",
+    position = "bottomright"
+  )
 ```
 
 The map shows two different kinds of vulnerable neighborhood. Southern Brooklyn
